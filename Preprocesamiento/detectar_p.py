@@ -1,20 +1,27 @@
 """
-detectar_p.py
-Encuentra P: la fila (contada desde arriba) donde está la superficie del agua en una foto.
+detectar_p.py  (versión 2)
+De cada foto saca:
+    P          -> fila (desde arriba) donde está la superficie del agua
+    regla_y    -> fila del borde superior de la regla
+    px_por_mm  -> cuántos píxeles mide 1 mm en ESA foto (medido con las marcas de la regla)
+    d_mm       -> distancia, en mm, desde el borde superior de la regla hasta el agua
 
-Uso:
-    python detectar_p.py foto.jpg
-    python detectar_p.py foto.jpg --roi 500 600 200 1800
-    python detectar_p.py carpeta_de_fotos/ --roi 500 600 200 1800
+¿Por qué d_mm y no solo P?
+    Entre escalones la cámara se movió (cambió de altura y de distancia). Entonces la misma
+    altura de agua cae en filas P distintas según la foto. La regla sí está siempre en el
+    mismo lugar físico, así que medir el agua "respecto a la regla y en mm" corrige ese movimiento:
+        d_mm = (P - regla_y) / px_por_mm
+    Esa es la entrada que usaremos en la curva patrón.
 
-    --roi x0 x1 y0 y1  -> rectángulo donde buscar (columnas x0..x1, filas y0..y1)
-    --canal r|g|b|gris -> canal de color a usar (rojo por defecto, sirve para agua azul)
+Uso (desde la carpeta Preprocesamiento):
+    python detectar_p.py ../Imagenes/30/301.heic      -> una sola foto (para probar)
+    python detectar_p.py ../Imagenes                  -> todas (una subcarpeta por escalón: 30, 60, ..., 540)
 
-Por cada foto guarda una imagen *_diag.png con la línea detectada y el perfil,
-para revisar a ojo que el algoritmo no se haya equivocado.
-Con una carpeta, además guarda resultados_P.csv con el P de cada foto.
+Guarda:
+    resultados_P.csv                          -> una fila por foto
+    diagnosticos/<escalon>/<foto>_diag.png    -> la foto con lo detectado, para revisar a ojo
 
-Solo usa numpy (la matemática), Pillow (abrir fotos) y matplotlib (gráficas).
+Necesita: numpy, pillow, matplotlib y pillow-heif (para las fotos .heic del iPhone)
 """
 
 import argparse
@@ -24,161 +31,229 @@ import os
 import numpy as np
 from PIL import Image, ImageOps
 import matplotlib
-matplotlib.use("Agg")  # para guardar gráficas sin abrir ventanas
+matplotlib.use("Agg")  # guardar gráficas sin abrir ventanas
 import matplotlib.pyplot as plt
 
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+    HEIC_DISPONIBLE = True
+except ImportError:
+    HEIC_DISPONIBLE = False
+
+EXTENSIONES = (".jpg", ".jpeg", ".png", ".heic")
+
+# Ajustes (en píxeles de la foto original de 3024 x 4032)
+MEDIO_ANCHO_FRANJA = 40   # la franja de búsqueda mide 80 px de ancho: cabe dentro del cuello de la botella
+VENTANA_SUAVIZADO = 9     # promedio móvil del perfil
+FILAS_SOSTENIDAS = 15     # el cambio de color debe mantenerse estas filas (para no confundirse con ruido)
+FRACCION_UMBRAL = 0.65    # el borde es donde el perfil ya recorrió el 65 % del camino de "aire" a "agua"
+
 
 # ---------------------------------------------------------------
-# 1. Cargar la foto como una matriz de números
+# 1. Cargar la foto
 # ---------------------------------------------------------------
 def cargar_imagen(ruta):
-    img = Image.open(ruta)
-    # Los celulares guardan la rotación aparte (EXIF); esto la aplica
-    # para que la foto quede derecha y las filas sean de verdad "de arriba a abajo".
-    img = ImageOps.exif_transpose(img).convert("RGB")
-    return np.asarray(img)  # forma: (filas, columnas, 3) con valores 0..255
+    if ruta.lower().endswith(".heic") and not HEIC_DISPONIBLE:
+        raise RuntimeError("para abrir fotos .heic instala primero: pip install pillow-heif")
+    img = ImageOps.exif_transpose(Image.open(ruta)).convert("RGB")  # enderezar según el celular
+    return np.asarray(img).astype(np.int16)  # int16 para poder restar sin desbordar
+
+
+def rojo_menos_azul(img):
+    # Agua azul -> muy negativo. Tela, mesa, texto, plástico (grises) -> cerca de 0. Regla naranja -> positivo.
+    return img[:, :, 0] - img[:, :, 2]
 
 
 # ---------------------------------------------------------------
-# 2. Perfil vertical: un valor de brillo por cada fila del recorte
+# 2. La regla: dónde está y cuántos píxeles mide 1 mm en esta foto
 # ---------------------------------------------------------------
-def perfil_vertical(img, roi, canal="r"):
-    x0, x1, y0, y1 = roi
-    recorte = img[y0:y1, x0:x1, :].astype(float)
+def medir_regla(img):
+    rojo, azul = img[:, :, 0], img[:, :, 2]
+    naranja = ((rojo - azul) > 90) & (rojo > 170)
 
-    if canal == "gris":
-        valores = recorte.mean(axis=2)
-    else:
-        indice = {"r": 0, "g": 1, "b": 2}[canal]
-        valores = recorte[:, :, indice]
+    # Altura aproximada del borde superior: primera fila con bastante naranja
+    y_aprox = np.nonzero(naranja[:, ::4].sum(axis=1) > 40)[0][0]
 
-    # Mediana por fila (no promedio): si una columna tiene un reflejo
-    # brillante del vidrio, la mediana lo ignora.
-    return np.median(valores, axis=1)
+    # Columnas de la regla, mirando solo su parte de arriba (ahí no la tapa la botella)
+    conteo = naranja[y_aprox + 30:y_aprox + 330, :].sum(axis=0)
+    columnas = np.nonzero(conteo > 0.3 * conteo.max())[0]
+    grupos = np.split(columnas, np.nonzero(np.diff(columnas) > 25)[0] + 1)
+    grupo = [g for g in grupos if len(g) >= 100][0]   # la regla: el primer bloque ancho
+    x0, x1 = int(grupo[0]), int(grupo[-1])
+
+    # Borde superior con precisión subpíxel: donde la fracción de naranja cruza 50 %
+    centro = (x0 + x1) // 2
+    fraccion = naranja[:, centro - 60:centro + 60].mean(axis=1)
+    i = int(np.argmax(fraccion > 0.5))
+    regla_y = (i - 1) + (0.5 - fraccion[i - 1]) / (fraccion[i] - fraccion[i - 1])
+
+    # Escala: las marcas de 1 mm forman un patrón que se repite. La transformada de Fourier
+    # encuentra cada cuántos píxeles se repite -> eso es px por mm.
+    gris = img.mean(axis=2)
+    tira = gris[int(regla_y) + 80:int(regla_y) + 1300, x0 + 4:x0 + 30].mean(axis=1)  # ~10 cm de marcas cortas
+    tira = tira - np.convolve(tira, np.ones(41) / 41, mode="same")  # quitar cambios lentos de luz
+    tira = tira[30:-30] * np.hanning(len(tira) - 60)
+    n = 1 << 18
+    espectro = np.abs(np.fft.rfft(tira, n))
+    frecuencias = np.fft.rfftfreq(n)
+    zona = (frecuencias > 1 / 14) & (frecuencias < 1 / 10.5)   # buscamos periodos de 10.5 a 14 px
+    px_por_mm = 1 / frecuencias[np.argmax(np.where(zona, espectro, 0))]
+
+    return regla_y, px_por_mm, (x0, x1)
 
 
-def suavizar(perfil, ventana=7):
-    # Promedio móvil: cada punto pasa a ser el promedio de sus vecinos.
-    # Quita el ruido fino de la cámara sin correr el borde.
-    nucleo = np.ones(ventana) / ventana
+# ---------------------------------------------------------------
+# 3. El agua: eje de la botella y borde superior del agua
+# ---------------------------------------------------------------
+def eje_botella(rb):
+    # Columna central de los píxeles azules (mirando la foto reducida, es más rápido)
+    reducida = rb[::8, ::8]
+    _, xs = np.nonzero(reducida < -40)
+    return int(np.median(xs)) * 8
+
+
+def perfil_vertical(rb, eje_x):
+    franja = rb[:, eje_x - MEDIO_ANCHO_FRANJA:eje_x + MEDIO_ANCHO_FRANJA]
+    perfil = np.median(franja, axis=1)    # mediana: ignora reflejos y texto
+    nucleo = np.ones(VENTANA_SUAVIZADO) / VENTANA_SUAVIZADO
     return np.convolve(perfil, nucleo, mode="same")
 
 
-# ---------------------------------------------------------------
-# 3. Buscar el borde: la caída de brillo más fuerte (aire claro -> agua oscura)
-# ---------------------------------------------------------------
-def encontrar_borde(perfil, margen=10):
-    # diferencia[i] = perfil[i+1] - perfil[i]  (cuánto cambia el brillo de una fila a la siguiente)
-    diferencia = np.diff(perfil)
-
-    # Ignoramos los bordes del recorte, donde el suavizado deja valores raros
-    zona = diferencia[margen:-margen]
-    i = int(np.argmin(zona)) + margen  # la caída más negativa
-
-    # Afinar a subpíxel: ajustamos una parábola con el mínimo y sus dos vecinos
-    # y tomamos el vértice. Así P puede valer, por ejemplo, 1250.37
-    a, b, c = diferencia[i - 1], diferencia[i], diferencia[i + 1]
-    denominador = a - 2 * b + c
-    corrimiento = 0.5 * (a - c) / denominador if denominador != 0 else 0.0
-
-    # +0.5 porque la diferencia i está "entre" la fila i y la fila i+1
-    posicion = i + 0.5 + corrimiento
-
-    # Contraste: qué tan grande es el salto de brillo. Si es muy pequeño,
-    # probablemente no encontró el agua sino ruido.
-    contraste = perfil[max(i - 15, 0)] - perfil[min(i + 15, len(perfil) - 1)]
-    return posicion, contraste, diferencia
+def primera_fila_sostenida(perfil, umbral, desde):
+    # Primera fila (de arriba hacia abajo) donde el perfil baja del umbral y SE QUEDA abajo
+    for i in range(desde, len(perfil) - FILAS_SOSTENIDAS):
+        if perfil[i:i + FILAS_SOSTENIDAS].max() < umbral:
+            return i
+    raise RuntimeError("no se encontró el borde del agua")
 
 
-def detectar_p(img, roi, canal="r", ventana=7):
-    perfil = suavizar(perfil_vertical(img, roi, canal), ventana)
-    posicion, contraste, diferencia = encontrar_borde(perfil)
-    P = roi[2] + posicion  # pasar de "fila dentro del recorte" a "fila de la foto"
-    return P, contraste, perfil, diferencia
+def borde_agua(perfil, desde):
+    """
+    Buscamos el nivel del aire y el del agua, y el borde es donde el perfil ya recorrió
+    el 65 % del camino entre los dos. Con la cámara por encima del agua, la superficie se ve
+    como una elipse: arriba una línea azul tenue (el borde de atrás) y abajo el azul fuerte
+    (el borde de adelante). El 65 % deja pasar la línea tenue y marca SIEMPRE el borde de
+    adelante, que es el que se ve en todas las fotos. Tomamos el PRIMER cruce desde arriba,
+    así que lo que esté dentro del agua (texto del lote, reflejos) no lo confunde.
+    """
+    nivel_aire = np.median(perfil[desde - 150:desde])
+    i0 = primera_fila_sostenida(perfil, nivel_aire - 40, desde)       # dónde empieza el azul
+    nivel_agua = np.percentile(perfil[i0:i0 + 400], 10)
+    umbral = nivel_aire + FRACCION_UMBRAL * (nivel_agua - nivel_aire)
+
+    i = primera_fila_sostenida(perfil, umbral, max(i0 - 30, desde))
+    # interpolación lineal entre la fila i-1 (arriba del umbral) y la fila i (abajo): subpíxel
+    P = (i - 1) + (perfil[i - 1] - umbral) / (perfil[i - 1] - perfil[i])
+    contraste = nivel_aire - nivel_agua
+    return P, contraste, umbral
 
 
 # ---------------------------------------------------------------
-# 4. Imagen de diagnóstico para revisar a ojo
+# 4. Todo junto para una foto
 # ---------------------------------------------------------------
-def guardar_diagnostico(img, roi, P, perfil, diferencia, ruta_salida, titulo=""):
-    x0, x1, y0, y1 = roi
-    filas = np.arange(y0, y0 + len(perfil))
+def analizar_foto(img):
+    rb = rojo_menos_azul(img)
+    regla_y, px_por_mm, regla_x = medir_regla(img)
+    eje_x = eje_botella(rb)
+    perfil = perfil_vertical(rb, eje_x)
+    P, contraste, umbral = borde_agua(perfil, desde=int(regla_y))
+    d_mm = (P - regla_y) / px_por_mm
+    return dict(P=P, eje_x=eje_x, regla_y=regla_y, px_por_mm=px_por_mm, d_mm=d_mm,
+                contraste=contraste, perfil=perfil, umbral=umbral, regla_x=regla_x)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 8),
-                                   gridspec_kw={"width_ratios": [1.3, 1]})
 
-    # Izquierda: la foto con el recorte (verde) y el borde detectado (rojo)
-    ax1.imshow(img)
-    ax1.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0,
-                                fill=False, edgecolor="lime", linewidth=1.5))
-    ax1.axhline(P, color="red", linewidth=1.2)
-    ax1.set_title(f"{titulo}\nP = {P:.2f}")
-    ax1.set_xlabel("columna (px)")
-    ax1.set_ylabel("fila (px)")
+def guardar_diagnostico(img, r, ruta_salida, titulo):
+    # Recorte alrededor de la botella y la regla, para que se vea bien
+    x_izq = max(r["eje_x"] - 700, 0)
+    x_der = min(r["regla_x"][1] + 150, img.shape[1])
+    y_arr = max(int(r["regla_y"]) - 150, 0)
+    y_aba = min(int(r["P"]) + 500, img.shape[0])
+    paso = 2  # mostrar a la mitad de resolución
+    recorte = img[y_arr:y_aba:paso, x_izq:x_der:paso].astype(np.uint8)
+    extension = [x_izq, x_der, y_aba, y_arr]  # para que los ejes sigan en píxeles de la foto original
 
-    # Derecha: el perfil de brillo y su derivada, con la fila como eje vertical
-    ax2.plot(perfil, filas, label="brillo (perfil)")
-    ax2.plot(diferencia, filas[:-1] + 0.5, label="cambio fila a fila")
-    ax2.axhline(P, color="red", linewidth=1.2, label="P detectado")
-    ax2.invert_yaxis()  # para que coincida con la foto (fila 0 arriba)
-    ax2.set_xlabel("valor")
-    ax2.legend(loc="lower left")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 9), gridspec_kw={"width_ratios": [1.4, 1]})
+    ax1.imshow(recorte, extent=extension)
+    ax1.axvspan(r["eje_x"] - MEDIO_ANCHO_FRANJA, r["eje_x"] + MEDIO_ANCHO_FRANJA,
+                color="lime", alpha=0.25, label="franja de búsqueda")
+    ax1.axhline(r["P"], color="red", lw=1.2, label="agua (P)")
+    ax1.axhline(r["regla_y"], color="magenta", lw=1.2, label="borde superior de la regla")
+    ax1.set_title(f"{titulo}\nP = {r['P']:.1f}   d = {r['d_mm']:.2f} mm   escala = {r['px_por_mm']:.3f} px/mm")
+    ax1.legend(loc="lower left", fontsize=8)
+
+    filas = np.arange(len(r["perfil"]))
+    zona = slice(y_arr, y_aba)
+    ax2.plot(r["perfil"][zona], filas[zona], label="rojo − azul (franja)")
+    ax2.axvline(r["umbral"], color="gray", ls="--", label="umbral 65 %")
+    ax2.axhline(r["P"], color="red", lw=1.2)
+    ax2.axhline(r["regla_y"], color="magenta", lw=1.2)
+    ax2.set_ylim(y_aba, y_arr)
+    ax2.set_xlabel("rojo − azul")
     ax2.grid(alpha=0.3)
+    ax2.legend(loc="lower left", fontsize=8)
 
     fig.tight_layout()
-    fig.savefig(ruta_salida, dpi=90)
+    fig.savefig(ruta_salida, dpi=80)
     plt.close(fig)
 
 
+def procesar_foto(ruta, ruta_diag=None):
+    r = analizar_foto(cargar_imagen(ruta))
+    if ruta_diag is None:
+        ruta_diag = os.path.splitext(ruta)[0] + "_diag.png"
+    guardar_diagnostico(cargar_imagen(ruta), r, ruta_diag, os.path.basename(ruta))
+    aviso = "  <- contraste bajo, revisar" if r["contraste"] < 60 else ""
+    print(f"{os.path.basename(ruta)}: P = {r['P']:.1f}  d = {r['d_mm']:.2f} mm  "
+          f"({r['px_por_mm']:.3f} px/mm){aviso}")
+    return r
+
+
 # ---------------------------------------------------------------
-# 5. Programa principal
+# 5. Todas las fotos del proyecto
 # ---------------------------------------------------------------
-EXTENSIONES = (".jpg", ".jpeg", ".png", ".heic")
+def es_foto(nombre):
+    return nombre.lower().endswith(EXTENSIONES) and "_diag" not in nombre
 
 
-def roi_por_defecto(img):
-    # Si no nos dan recorte: una franja delgada en el centro, de arriba a abajo
-    filas, columnas = img.shape[:2]
-    centro = columnas // 2
-    ancho = max(columnas // 40, 10)
-    return (centro - ancho, centro + ancho, 20, filas - 20)
+def procesar_proyecto(carpeta_imagenes, carpeta_salida):
+    # El volumen sale del nombre de la subcarpeta; se ordenan como números (30, 60, ..., 540)
+    escalones = sorted((d for d in os.listdir(carpeta_imagenes)
+                        if d.isdigit() and os.path.isdir(os.path.join(carpeta_imagenes, d))), key=int)
+    carpeta_diag = os.path.join(carpeta_salida, "diagnosticos")
+    ruta_csv = os.path.join(carpeta_salida, "resultados_P.csv")
 
+    with open(ruta_csv, "w", newline="") as archivo:
+        escritor = csv.writer(archivo)
+        escritor.writerow(["volumen_ml", "foto", "P", "regla_y", "px_por_mm", "d_mm", "eje_x", "contraste"])
+        for escalon in escalones:
+            print(f"\n--- Escalón {escalon} mL ---")
+            carpeta = os.path.join(carpeta_imagenes, escalon)
+            os.makedirs(os.path.join(carpeta_diag, escalon), exist_ok=True)
+            for f in sorted(filter(es_foto, os.listdir(carpeta))):
+                ruta_diag = os.path.join(carpeta_diag, escalon, os.path.splitext(f)[0] + "_diag.png")
+                try:
+                    r = procesar_foto(os.path.join(carpeta, f), ruta_diag)
+                    escritor.writerow([escalon, f, f"{r['P']:.2f}", f"{r['regla_y']:.2f}",
+                                       f"{r['px_por_mm']:.4f}", f"{r['d_mm']:.3f}",
+                                       r["eje_x"], f"{r['contraste']:.1f}"])
+                except Exception as error:  # una foto con problemas no debe tumbar todo
+                    print(f"{f}: ERROR -> {error}")
 
-def procesar_foto(ruta, roi, canal):
-    img = cargar_imagen(ruta)
-    if roi is None:
-        roi = roi_por_defecto(img)
-    P, contraste, perfil, diferencia = detectar_p(img, roi, canal)
-
-    base, _ = os.path.splitext(ruta)
-    guardar_diagnostico(img, roi, P, perfil, diferencia,
-                        base + "_diag.png", os.path.basename(ruta))
-
-    aviso = "  <- contraste bajo, revisar" if contraste < 20 else ""
-    print(f"{os.path.basename(ruta)}: P = {P:.2f}  (contraste {contraste:.0f}){aviso}")
-    return P, contraste
+    print(f"\nGuardado: {ruta_csv}")
+    print(f"Imágenes de diagnóstico en: {carpeta_diag}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Detecta la fila P del nivel del agua.")
-    parser.add_argument("ruta", help="una foto o una carpeta con fotos")
-    parser.add_argument("--roi", nargs=4, type=int, metavar=("X0", "X1", "Y0", "Y1"))
-    parser.add_argument("--canal", default="r", choices=["r", "g", "b", "gris"])
+    parser = argparse.ArgumentParser(description="Detecta el nivel del agua y la escala de la regla.")
+    parser.add_argument("ruta", help="una foto, o la carpeta Imagenes con subcarpetas por escalón")
+    parser.add_argument("--salida", default=".", help="dónde guardar resultados (por defecto, la carpeta actual)")
     args = parser.parse_args()
 
     if os.path.isdir(args.ruta):
-        fotos = sorted(f for f in os.listdir(args.ruta)
-                       if f.lower().endswith(EXTENSIONES) and "_diag" not in f)
-        ruta_csv = os.path.join(args.ruta, "resultados_P.csv")
-        with open(ruta_csv, "w", newline="") as archivo:
-            escritor = csv.writer(archivo)
-            escritor.writerow(["foto", "P", "contraste"])
-            for f in fotos:
-                P, contraste = procesar_foto(os.path.join(args.ruta, f), args.roi, args.canal)
-                escritor.writerow([f, f"{P:.2f}", f"{contraste:.1f}"])
-        print(f"\nGuardado: {ruta_csv}")
+        procesar_proyecto(args.ruta, args.salida)
     else:
-        procesar_foto(args.ruta, args.roi, args.canal)
+        procesar_foto(args.ruta)
 
 
 if __name__ == "__main__":

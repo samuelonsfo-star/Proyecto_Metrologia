@@ -1,0 +1,9 @@
+# Fotos originales (están en Drive)
+Imagenes/
+
+# Diagnósticos del detector (se regeneran corriendo detectar_p.py)
+Preprocesamiento/diagnosticos/
+*_diag.png
+
+# Archivos que crea Python solo
+__pycache__/
