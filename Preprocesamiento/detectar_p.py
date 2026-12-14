@@ -178,6 +178,17 @@ def analizar_foto(img):
     perfil = perfil_vertical(rb, eje_x)
     P, contraste, umbral = borde_agua(perfil, desde=int(regla_y))
     d_mm = (P - regla_y) / px_por_mm
+
+    # Comprobación: debajo del borde encontrado tiene que haber AGUA hasta cerca del fondo.
+    # Si lo azul que encontró era algo del fondo de la foto (un toldo, una pared pintada),
+    # debajo aparece botella vacía y el resultado no sirve. En las 89 fotos del experimento
+    # al menos el 87 % de esas filas es agua; pedimos 60 %.
+    fondo_y = int(regla_y + 185 * px_por_mm)          # unos 15 mm por encima de la mesa
+    if fondo_y > int(P) + 70:
+        agua_debajo = np.mean(perfil[int(P) + 20:fondo_y] < umbral)
+        if agua_debajo < 0.6:
+            raise RuntimeError("el borde que encontré no es el del agua (debajo no hay agua): "
+                               "probablemente detrás de la botella hay algo azul u oscuro")
     return dict(P=P, eje_x=eje_x, regla_y=regla_y, px_por_mm=px_por_mm, d_mm=d_mm,
                 contraste=contraste, perfil=perfil, umbral=umbral, regla_x=regla_x)
 
