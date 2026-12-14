@@ -111,7 +111,7 @@ def main():
         V_ref = args.masa / args.densidad
         u_ref = np.sqrt((args.resolucion / 2 / np.sqrt(3)) ** 2 + (args.exactitud / np.sqrt(3)) ** 2) / args.densidad
         error = pres["V"] - V_ref
-        En = abs(error) / (K * np.sqrt(pres["u_c"] ** 2 + u_ref ** 2))
+        En = abs(error) / np.sqrt(pres["U"] ** 2 + (K * u_ref) ** 2)
         comparacion = (V_ref, K * u_ref, error, En)
         texto_referencia = f"Balanza: {args.masa:g} g ÷ {args.densidad} g/mL = {V_ref:.1f} ± {K * u_ref:.1f} mL"
     elif escalones:
@@ -132,11 +132,11 @@ def main():
                                                      f"d = ({r['P']:.1f} − {r['regla_y']:.1f}) / {r['px_por_mm']:.3f}"
                                                      f" = {d:.2f} mm"]),
         ("Curva patrón (regresión lineal)", [f"h = {ctx['c0']:.2f} − {abs(ctx['c1']):.4f}·d",
-                                             f"h = {h:.1f} ± {pres['U_h']:.1f} mm  (k = {K})"]),
+                                             f"h = {h:.1f} ± {pres['U_h']:.1f} mm  (k = {pres['k_h']:.2f})"]),
         ("Volumen con el perfil de la botella", ["V = V_fondo + ∫ (π/4)·D(z)² dz",
                                                  f"sección: {seccion}  ·  1 mm de altura = {pres['A_h']:.2f} mL",
                                                  f"V = {pres['V']:.1f} mL"]),
-        ("Incertidumbre", [f"GUM: ± {pres['U']:.1f} mL  (k = {K}, {100 * pres['U'] / pres['V']:.1f} %)",
+        ("Incertidumbre", [f"GUM: ± {pres['U']:.1f} mL  (k = {pres['k']:.2f}, {100 * pres['U'] / pres['V']:.1f} %)",
                            f"Monte Carlo 95 %: [{intervalo[0]:.1f}, {intervalo[1]:.1f}] mL",
                            f"domina: {nombres_cortos[principal]} "
                            f"({100 * pres['contrib'][principal] / pres['u_c'] ** 2:.0f} %)"]),
@@ -150,7 +150,7 @@ def main():
             lineas.append("(primer escalón: fondo irregular, no representativo)")
         pasos.append(("Comparación con la referencia", lineas))
     else:
-        pasos.append(("Resultado", [f"V = {pres['V']:.1f} ± {pres['U']:.1f} mL   (k = {K})",
+        pasos.append(("Resultado", [f"V = {pres['V']:.1f} ± {pres['U']:.1f} mL   (k = {pres['k']:.2f})",
                                     f"el volumen está entre {pres['V'] - pres['U']:.1f} y {pres['V'] + pres['U']:.1f} mL "
                                     f"con ~95 % de confianza"]))
 
@@ -224,7 +224,7 @@ def main():
     ax.set_title("3. Resultado", fontsize=17)
     texto = [
         (f"V = {pres['V']:.1f} ± {pres['U']:.1f} mL", 30, "bold", AZUL),
-        (f"incertidumbre expandida, k = {K}  ({100 * pres['U'] / pres['V']:.1f} %)", 13, "normal", "black"),
+        (f"incertidumbre expandida, k = {pres['k']:.2f}  ({100 * pres['U'] / pres['V']:.1f} %)", 13, "normal", "black"),
         (f"Monte Carlo 95 %: [{intervalo[0]:.1f}, {intervalo[1]:.1f}] mL", 13, "normal", "black"),
         ("", 8, "normal", "black"),
     ]

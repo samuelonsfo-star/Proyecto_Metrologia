@@ -27,13 +27,35 @@ CARPETA_DATOS = os.path.join("..", "Datos")
 CARPETA_FIGURAS = os.path.join("..", "Figuras")
 
 NIVELES = [150, 330, 510]     # escalones (volumen nominal) donde se evalúa el presupuesto
-K = 2                         # factor de cobertura (~95 %)
+K = 2                         # factor de cobertura de la REFERENCIA (jeringas, muchos grados de libertad)
+# El factor de cobertura del MODELO sale de la t de Student (95 %) con los grados de libertad efectivos
+# (Welch-Satterthwaite), igual que en las prácticas del curso: k = TINV(0,05; ν_eff) en Excel.
+T_95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
+        11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
+        20: 2.086, 21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060, 26: 2.056, 27: 2.052, 28: 2.048,
+        29: 2.045, 30: 2.042, 31: 2.040, 32: 2.037, 33: 2.035, 34: 2.032, 35: 2.030, 36: 2.028,
+        37: 2.026, 38: 2.024, 39: 2.023, 40: 2.021, 45: 2.014, 50: 2.009, 60: 2.000, 80: 1.990, 100: 1.984, 120: 1.980}
 N_MONTECARLO = 200_000
 
 # --- Valores tipo B (supuestos, justificar en el informe) ---
 PX_POR_MM = 12.4              # escala típica de las fotos
 SEMI_BORDE_PX = 1.0           # el borde del agua en el perfil puede correrse ±1 px a cada lado
 TOLERANCIA_REGLA = 0.001      # ±0.1 % en la escala de una regla escolar (±0.2 mm en 20 cm)
+
+
+def factor_cobertura(gl):
+    """t de Student bilateral al 95 % para gl grados de libertad (se trunca al entero, criterio conservador)."""
+    if not np.isfinite(gl) or gl > 120:
+        return 1.960
+    gl = max(1, int(gl))
+    if gl in T_95:
+        return T_95[gl]
+    tabla = sorted(T_95)
+    arriba = min(g for g in tabla if g > gl)
+    abajo = max(g for g in tabla if g < gl)
+    # interpolación en 1/gl (la forma usual de interpolar la tabla t)
+    f = (1 / abajo - 1 / gl) / (1 / abajo - 1 / arriba)
+    return T_95[abajo] + f * (T_95[arriba] - T_95[abajo])
 
 
 def leer_csv(ruta):
@@ -115,9 +137,12 @@ def presupuesto(ctx, h):
 
     # incertidumbre de la altura sola (las fuentes que afectan h)
     u_h = np.sqrt((c1 * ctx["s_rep"]) ** 2 + (c1 * fuentes[1][3]) ** 2 + ctx["curva"]["error_estandar_mm"] ** 2)
+    gl_h = u_h ** 4 / ((c1 * ctx["s_rep"]) ** 4 / ctx["gl_rep"] + ctx["curva"]["error_estandar_mm"] ** 4 / 12)
+    k = factor_cobertura(gl_ef)
+    k_h = factor_cobertura(gl_h)
 
     return dict(h=h, V=V, A_h=A_h, D_ef=D_ef, u_D_A=u_D_tipoA, u_D_B=u_D_tipoB, fuentes=fuentes,
-                contrib=contrib, u_c=u_c, U=K * u_c, gl_ef=gl_ef, u_h=u_h, U_h=K * u_h)
+                contrib=contrib, u_c=u_c, U=k * u_c, k=k, gl_ef=gl_ef, u_h=u_h, U_h=k_h * u_h, k_h=k_h)
 
 
 def montecarlo(ctx, pres, n=N_MONTECARLO, semilla=0):
@@ -136,7 +161,7 @@ def error_normalizado(ctx, pres, jeringas, V_modelo):
     V_ref = jeringas * ctx["vol"]["V_jeringa_ml"]
     u_ref = jeringas * ctx["vol"]["u_V_jeringa_ml"]   # el error de la jeringa se repite en cada jeringazo
     error = V_modelo - V_ref
-    En = abs(error) / (K * np.sqrt(pres["u_c"] ** 2 + u_ref ** 2))
+    En = abs(error) / np.sqrt(pres["U"] ** 2 + (K * u_ref) ** 2)
     return V_ref, K * u_ref, error, En
 
 
@@ -161,13 +186,13 @@ def main():
         for (nombre, tipo, dist, u, unidad, c, _), cu2 in zip(p["fuentes"], p["contrib"]):
             print(f"{nombre:38s} {tipo:4s} {dist:12s} {u:10.4f} {unidad:>9s} {c:10.3f} {np.sqrt(cu2):10.3f} {100 * cu2 / p['u_c'] ** 2:6.1f}%")
         print(f"Incertidumbre combinada u_c(V) = {p['u_c']:.2f} mL   (grados de libertad efectivos ≈ {p['gl_ef']:.0f})")
-        print(f"Incertidumbre expandida U = k·u_c = {p['U']:.2f} mL  (k = {K})  ->  V = {p['V']:.1f} ± {p['U']:.1f} mL"
+        print(f"Incertidumbre expandida U = k·u_c = {p['U']:.2f} mL  (k = {p['k']:.3f}, t de Student 95 %)  ->  V = {p['V']:.1f} ± {p['U']:.1f} mL"
               f"  ({100 * p['U'] / p['V']:.1f} %)")
         print(f"Monte Carlo: u = {u_mc:.2f} mL, intervalo 95 % = [{intervalo[0]:.1f}, {intervalo[1]:.1f}] mL")
 
-        resumen.append([nivel, p["h"], p["V"], p["u_c"], p["U"], u_mc] + list(100 * p["contrib"] / p["u_c"] ** 2))
+        resumen.append([nivel, p["h"], p["V"], p["u_c"], p["gl_ef"], p["k"], p["U"], u_mc] + list(100 * p["contrib"] / p["u_c"] ** 2))
         eje.barh([f[0] for f in p["fuentes"]][::-1], (100 * p["contrib"] / p["u_c"] ** 2)[::-1])
-        eje.set_title(f"{nivel} mL nominal: V = {p['V']:.0f} ± {p['U']:.1f} mL (k=2)")
+        eje.set_title(f"{nivel} mL nominal: V = {p['V']:.0f} ± {p['U']:.1f} mL (k={p['k']:.2f})")
         eje.set_xlabel("aporte a u_c² (%)")
         eje.grid(alpha=0.3, axis="x")
 
@@ -176,7 +201,7 @@ def main():
 
     with open(os.path.join(CARPETA_DATOS, "presupuesto_incertidumbre.csv"), "w", newline="") as archivo:
         escritor = csv.writer(archivo)
-        escritor.writerow(["nivel_nominal_ml", "h_mm", "V_ml", "u_c_ml", "U_k2_ml", "u_montecarlo_ml",
+        escritor.writerow(["nivel_nominal_ml", "h_mm", "V_ml", "u_c_ml", "gl_efectivos", "k", "U_ml", "u_montecarlo_ml",
                            "aporte_repetibilidad", "aporte_pixel", "aporte_curva", "aporte_perfil_A",
                            "aporte_perfil_B", "aporte_fondo", "aporte_regla"])
         for fila in resumen:
