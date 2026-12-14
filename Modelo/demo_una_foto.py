@@ -10,7 +10,13 @@ Uso (desde la carpeta Modelo):
     python demo_una_foto.py ../Imagenes/300/300-1.heic
     python demo_una_foto.py ../Imagenes/300/300-1.heic --mostrar     (abre las figuras al terminar)
 
-Si la foto está en una carpeta de escalón (30, 60, ..., 540), también la compara con las jeringas.
+Por defecto solo predice el volumen (V ± U). Referencia para comparar (opcional):
+    --masa 312        -> masa del agua en gramos, pesada en la balanza (botella tarada, luego llena)
+    o, si la foto está en una carpeta de escalón (30, 60, ..., 540), se compara con los escalones
+    del experimento (cada escalón = 6 jeringazos de 5 mL ≈ 26.95 mL reales).
+
+Ejemplo con balanza:
+    python demo_una_foto.py ../Imagenes_clase/foto1.heic --masa 312 --mostrar
 Genera dos figuras que se REEMPLAZAN en cada corrida:
     ../Figuras/demo/1_paso_a_paso.png   -> los 8 pasos con sus números
     ../Figuras/demo/2_resultado.png     -> la foto, el perfil, el resultado y la incertidumbre
@@ -31,7 +37,7 @@ from matplotlib.patches import Ellipse  # noqa: E402
 from incertidumbre import (cargar_contexto, altura, presupuesto, montecarlo,  # noqa: E402
                            error_normalizado, K)
 
-VOLUMEN_NOMINAL_JERINGA = 30
+VOLUMEN_NOMINAL_ESCALON = 30     # nombre de las carpetas: 30, 60, ... (6 jeringazos de 5 mL)
 AZUL = "#1f77b4"
 
 
@@ -71,11 +77,15 @@ def main():
     parser = argparse.ArgumentParser(description="Análisis completo de una foto.")
     parser.add_argument("foto")
     parser.add_argument("--mostrar", action="store_true", help="abrir la figura al terminar")
+    parser.add_argument("--masa", type=float, help="masa del agua en gramos (balanza)")
+    parser.add_argument("--resolucion", type=float, default=1.0, help="resolución de la balanza en g (por defecto 1)")
+    parser.add_argument("--exactitud", type=float, default=2.0, help="exactitud de la balanza, ± g (por defecto 2)")
+    parser.add_argument("--densidad", type=float, default=0.997, help="densidad del agua en g/mL (por defecto 0.997, ~23 °C)")
     args = parser.parse_args()
 
     nombre = os.path.basename(args.foto)
     carpeta = os.path.basename(os.path.dirname(os.path.abspath(args.foto)))
-    jeringas = int(carpeta) // VOLUMEN_NOMINAL_JERINGA if carpeta.isdigit() else None
+    escalones = int(carpeta) // VOLUMEN_NOMINAL_ESCALON if carpeta.isdigit() else None
 
     ctx = cargar_contexto()
 
@@ -93,9 +103,21 @@ def main():
     nombres_cortos = ["repetibilidad de la detección", "resolución del píxel", "curva patrón",
                       "perfil (entre fotos)", "perfil (borde)", "volumen del fondo", "escala de la regla"]
 
+    # --- Referencia ---
     comparacion = None
-    if jeringas:
-        comparacion = error_normalizado(ctx, pres, jeringas, pres["V"])
+    if args.masa is not None:
+        # Balanza: V_ref = m / densidad. Incertidumbre: resolución (rectangular, ±resolución/2)
+        # y exactitud (rectangular, ±exactitud), pasadas a mL dividiendo por la densidad.
+        V_ref = args.masa / args.densidad
+        u_ref = np.sqrt((args.resolucion / 2 / np.sqrt(3)) ** 2 + (args.exactitud / np.sqrt(3)) ** 2) / args.densidad
+        error = pres["V"] - V_ref
+        En = abs(error) / (K * np.sqrt(pres["u_c"] ** 2 + u_ref ** 2))
+        comparacion = (V_ref, K * u_ref, error, En)
+        texto_referencia = f"Balanza: {args.masa:g} g ÷ {args.densidad} g/mL = {V_ref:.1f} ± {K * u_ref:.1f} mL"
+    elif escalones:
+        comparacion = error_normalizado(ctx, pres, escalones, pres["V"])
+        texto_referencia = (f"{escalones} escalones × {ctx['vol']['V_jeringa_ml']:.2f} mL = "
+                            f"{comparacion[0]:.1f} ± {comparacion[1]:.1f} mL")
 
     # --- Texto de cada paso (para la figura del paso a paso) ---
     pasos = [
@@ -121,14 +143,16 @@ def main():
     ]
     if comparacion:
         V_ref, U_ref, error, En = comparacion
-        lineas = [f"{jeringas} jeringas × {ctx['vol']['V_jeringa_ml']:.2f} mL = {V_ref:.1f} ± {U_ref:.1f} mL",
+        lineas = [texto_referencia,
                   f"error = {error:+.1f} mL ({100 * error / V_ref:+.2f} %)  ·  En = {En:.2f} "
                   f"{'✓ concuerdan' if En <= 1 else '✗ no concuerdan'}"]
-        if jeringas == 1:
+        if args.masa is None and escalones == 1:
             lineas.append("(primer escalón: fondo irregular, no representativo)")
         pasos.append(("Comparación con la referencia", lineas))
     else:
-        pasos.append(("Comparación con la referencia", ["sin referencia: la foto no está en una carpeta de escalón"]))
+        pasos.append(("Resultado", [f"V = {pres['V']:.1f} ± {pres['U']:.1f} mL   (k = {K})",
+                                    f"el volumen está entre {pres['V'] - pres['U']:.1f} y {pres['V'] + pres['U']:.1f} mL "
+                                    f"con ~95 % de confianza"]))
 
     carpeta_salida = os.path.join("..", "Figuras", "demo")
     os.makedirs(carpeta_salida, exist_ok=True)
@@ -208,8 +232,7 @@ def main():
         V_ref, U_ref, error, En = comparacion
         concuerda = En <= 1
         texto += [
-            (f"Referencia: {jeringas} jeringas × {ctx['vol']['V_jeringa_ml']:.2f} mL = {V_ref:.1f} ± {U_ref:.1f} mL",
-             14, "normal", "black"),
+            (f"Referencia: {texto_referencia.replace('Balanza: ', 'balanza, ')}", 14, "normal", "black"),
             (f"Error: {error:+.1f} mL  ({100 * error / V_ref:+.2f} %)", 18, "bold", "black"),
             (f"En = {En:.2f}  →  {'concuerdan ✓' if concuerda else 'no concuerdan ✗'}", 18, "bold",
              "green" if concuerda else "red"),
