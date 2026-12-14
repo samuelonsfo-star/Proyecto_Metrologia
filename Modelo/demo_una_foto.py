@@ -91,7 +91,13 @@ def main():
 
     # --- Detección ---
     img = cargar_imagen(args.foto)
-    r = analizar_foto(img)
+    try:
+        r = analizar_foto(img)
+    except (RuntimeError, IndexError, ValueError) as error:
+        print(f"\nNo pude analizar la foto: {error}.")
+        print("Revisa el montaje: fondo claro y liso detrás de la botella, la regla parada al lado "
+              "y completa (sin manos encima), y el agua con colorante azul.\n")
+        sys.exit(1)
     d = r["d_mm"]
 
     # --- Curva patrón, volumen e incertidumbre ---

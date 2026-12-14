@@ -72,15 +72,29 @@ def medir_regla(img):
     rojo, azul = img[:, :, 0], img[:, :, 2]
     naranja = ((rojo - azul) > 90) & (rojo > 170)
 
-    # Altura aproximada del borde superior: primera fila con bastante naranja
-    y_aprox = np.nonzero(naranja[:, ::4].sum(axis=1) > 40)[0][0]
+    # Zona de la regla: es la franja naranja MÁS ALTA de la foto (20 cm de alto). Así no la
+    # confundimos con otras cosas naranjas o rojas que salgan en la foto (ropa, cuadernos...).
+    alto = naranja.sum(axis=0)
+    if alto.max() < 0.25 * img.shape[0]:
+        raise RuntimeError("no encontré la regla: debe verse completa, parada al lado de la botella")
+    cols = np.nonzero(alto > 0.5 * alto.max())[0]
+    bloques = np.split(cols, np.nonzero(np.diff(cols) > 25)[0] + 1)
+    bloque = max(bloques, key=lambda g: alto[g].sum())
+    c0 = max(int(bloque[0]) - 150, 0)
+    c1 = min(int(bloque[-1]) + 150, img.shape[1])
+    zona = naranja[:, c0:c1]
+
+    # Altura aproximada del borde superior: primera fila con bastante naranja (dentro de la zona)
+    y_aprox = np.nonzero(zona[:, ::4].sum(axis=1) > 40)[0][0]
 
     # Columnas de la regla, mirando solo su parte de arriba (ahí no la tapa la botella)
-    conteo = naranja[y_aprox + 30:y_aprox + 330, :].sum(axis=0)
+    conteo = zona[y_aprox + 30:y_aprox + 330, :].sum(axis=0)
     columnas = np.nonzero(conteo > 0.3 * conteo.max())[0]
     grupos = np.split(columnas, np.nonzero(np.diff(columnas) > 25)[0] + 1)
-    grupo = [g for g in grupos if len(g) >= 100][0]   # la regla: el primer bloque ancho
-    x0, x1 = int(grupo[0]), int(grupo[-1])
+    grupos = [g for g in grupos if len(g) >= 100]   # la regla: el primer bloque ancho
+    if not grupos:
+        raise RuntimeError("no encontré la regla: debe verse completa, parada al lado de la botella")
+    x0, x1 = int(grupos[0][0]) + c0, int(grupos[0][-1]) + c0
 
     # Borde superior con precisión subpíxel: donde la fracción de naranja cruza 50 %
     centro = (x0 + x1) // 2
@@ -143,6 +157,11 @@ def borde_agua(perfil, desde):
     umbral = nivel_aire + FRACCION_UMBRAL * (nivel_agua - nivel_aire)
 
     i = primera_fila_sostenida(perfil, umbral, max(i0 - 30, desde))
+    if perfil[i - 1] <= umbral:
+        # Ya estaba "en agua" desde que empezó a buscar: no hay un cruce de aire a agua.
+        # Pasa cuando detrás de la botella hay cosas azules u oscuras (fondo no liso).
+        raise RuntimeError("no encontré un borde claro del agua: revisa que detrás de la botella "
+                           "haya un fondo claro y liso (tela o papel blanco)")
     # interpolación lineal entre la fila i-1 (arriba del umbral) y la fila i (abajo): subpíxel
     P = (i - 1) + (perfil[i - 1] - umbral) / (perfil[i - 1] - perfil[i])
     contraste = nivel_aire - nivel_agua
